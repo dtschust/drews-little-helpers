@@ -257,6 +257,21 @@ async function buildContext(): Promise<MCPContext> {
 		},
 	} as Tool);
 
+	tools.push({
+		name: 'get-rss-entries-raw',
+		description:
+			'Get up to 1,000 most recent unread RSS entries without tag grouping. Cached for 10 minutes.',
+		inputSchema: {
+			type: 'object' as const,
+			properties: {},
+			additionalProperties: false,
+		},
+		title: 'Get Raw RSS Entries',
+		_meta: {
+			'openai/widgetAccessible': true,
+		},
+	} as Tool);
+
 	const resources: Resource[] = widgets.map((widget) => ({
 		uri: widget.templateUri,
 		name: widget.title,
@@ -404,6 +419,19 @@ async function buildContext(): Promise<MCPContext> {
 							},
 						],
 						structuredContent: data,
+					};
+				}
+				case 'get-rss-entries-raw': {
+					const entries = await getRSSEntriesRaw();
+
+					return {
+						content: [
+							{
+								type: 'text',
+								text: `Found ${entries.length} unread RSS entries`,
+							},
+						],
+						structuredContent: { entries },
 					};
 				}
 				default:
@@ -665,6 +693,8 @@ async function fetchMovie({ torrentId, movieTitle }: { torrentId: number; movieT
 
 const FEEDBIN_BASE_URL = 'https://tools.drew.shoes/v2';
 const RSS_ENTRIES_CACHE_TTL_MS = 10 * 60 * 1000;
+const RSS_ENTRIES_RAW_LIMIT = 1000;
+const FEEDBIN_ENTRIES_PAGE_SIZE = 100;
 
 let rssEntriesCache:
 	| {
@@ -675,16 +705,14 @@ let rssEntriesCache:
 
 type RssEntriesResponse = FeedbinTagData;
 
-// TODO: Need to have a separate tool to just fetch feed names/tags and unread counts.
-// then modify this tool to be able to fetch an individual feed or tag.
-// the goal here is to not use as much context
-async function getRSSEntries(): Promise<RssEntriesResponse> {
-	const now = Date.now();
+let rssEntriesRawCache:
+	| {
+			data: FeedbinEntry[];
+			expiresAt: number;
+	  }
+	| undefined;
 
-	if (rssEntriesCache && rssEntriesCache.expiresAt > now) {
-		return rssEntriesCache.data;
-	}
-
+function createFeedbinFetcher() {
 	const authToken = process.env.FEEDBIN_AUTH;
 	if (!authToken) {
 		throw new Error('FEEDBIN_AUTH is not set');
@@ -693,7 +721,7 @@ async function getRSSEntries(): Promise<RssEntriesResponse> {
 	headers.set('Authorization', authToken);
 	headers.set('Content-Type', 'application/json');
 
-	const fetchFeedbinResource = async <T>(path: string): Promise<T> => {
+	return async <T>(path: string): Promise<T> => {
 		const res = await fetch(`${FEEDBIN_BASE_URL}/${path}`, {
 			headers,
 		});
@@ -705,6 +733,19 @@ async function getRSSEntries(): Promise<RssEntriesResponse> {
 
 		return (await res.json()) as T;
 	};
+}
+
+// TODO: Need to have a separate tool to just fetch feed names/tags and unread counts.
+// then modify this tool to be able to fetch an individual feed or tag.
+// the goal here is to not use as much context
+async function getRSSEntries(): Promise<RssEntriesResponse> {
+	const now = Date.now();
+
+	if (rssEntriesCache && rssEntriesCache.expiresAt > now) {
+		return rssEntriesCache.data;
+	}
+
+	const fetchFeedbinResource = createFeedbinFetcher();
 
 	const [taggings, subscriptions, unreadEntries] = await Promise.all([
 		fetchFeedbinResource<FeedbinTagging[]>('taggings.json'),
@@ -728,9 +769,18 @@ async function getRSSEntries(): Promise<RssEntriesResponse> {
 		return acc;
 	}, new Map());
 
+	// Give subscriptions without tags a synthetic tag in the response.
+	const taggedFeedIds = new Set(taggings.map(({ feed_id }) => feed_id));
+	const taggingsWithFallback: FeedbinTagging[] = [
+		...taggings,
+		...subscriptions
+			.filter(({ feed_id }) => !taggedFeedIds.has(feed_id))
+			.map(({ feed_id }) => ({ name: 'untagged', feed_id })),
+	];
+
 	const data: FeedbinTagData = {};
 
-	for (const tagging of taggings) {
+	for (const tagging of taggingsWithFallback) {
 		const subscription = subscriptionsByFeedId.get(tagging.feed_id);
 		if (!subscription) {
 			continue;
@@ -755,4 +805,34 @@ async function getRSSEntries(): Promise<RssEntriesResponse> {
 	};
 
 	return data;
+}
+
+async function getRSSEntriesRaw(): Promise<FeedbinEntry[]> {
+	const now = Date.now();
+
+	if (rssEntriesRawCache && rssEntriesRawCache.expiresAt > now) {
+		return rssEntriesRawCache.data;
+	}
+
+	const fetchFeedbinResource = createFeedbinFetcher();
+	const entries: FeedbinEntry[] = [];
+
+	for (let page = 1; entries.length < RSS_ENTRIES_RAW_LIMIT; page += 1) {
+		const batch = await fetchFeedbinResource<FeedbinEntry[]>(
+			`entries.json?read=false&per_page=${FEEDBIN_ENTRIES_PAGE_SIZE}&page=${page}`
+		);
+		entries.push(...batch.slice(0, RSS_ENTRIES_RAW_LIMIT - entries.length));
+
+		if (batch.length < FEEDBIN_ENTRIES_PAGE_SIZE) {
+			break;
+		}
+	}
+
+	// Cache only the complete successful result, including an empty unread list.
+	rssEntriesRawCache = {
+		data: entries,
+		expiresAt: Date.now() + RSS_ENTRIES_CACHE_TTL_MS,
+	};
+
+	return entries;
 }
