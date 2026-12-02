@@ -272,6 +272,21 @@ async function buildContext(): Promise<MCPContext> {
 		},
 	} as Tool);
 
+	tools.push({
+		name: 'get-all-rss-entries-raw',
+		description:
+			'Get up to 1,000 most recent RSS entries, read or unread, without tag grouping. Cached for 10 minutes.',
+		inputSchema: {
+			type: 'object' as const,
+			properties: {},
+			additionalProperties: false,
+		},
+		title: 'Get All Raw RSS Entries',
+		_meta: {
+			'openai/widgetAccessible': true,
+		},
+	} as Tool);
+
 	const resources: Resource[] = widgets.map((widget) => ({
 		uri: widget.templateUri,
 		name: widget.title,
@@ -429,6 +444,19 @@ async function buildContext(): Promise<MCPContext> {
 							{
 								type: 'text',
 								text: `Found ${entries.length} unread RSS entries`,
+							},
+						],
+						structuredContent: { entries },
+					};
+				}
+				case 'get-all-rss-entries-raw': {
+					const entries = await getAllRSSEntriesRaw();
+
+					return {
+						content: [
+							{
+								type: 'text',
+								text: `Found ${entries.length} RSS entries`,
 							},
 						],
 						structuredContent: { entries },
@@ -712,6 +740,13 @@ let rssEntriesRawCache:
 	  }
 	| undefined;
 
+let allRssEntriesRawCache:
+	| {
+			data: FeedbinEntry[];
+			expiresAt: number;
+	  }
+	| undefined;
+
 function createFeedbinFetcher() {
 	const authToken = process.env.FEEDBIN_AUTH;
 	if (!authToken) {
@@ -814,12 +849,43 @@ async function getRSSEntriesRaw(): Promise<FeedbinEntry[]> {
 		return rssEntriesRawCache.data;
 	}
 
+	const entries = await fetchRSSEntriesRaw('unread');
+
+	// Cache only the complete successful result, including an empty unread list.
+	rssEntriesRawCache = {
+		data: entries,
+		expiresAt: Date.now() + RSS_ENTRIES_CACHE_TTL_MS,
+	};
+
+	return entries;
+}
+
+async function getAllRSSEntriesRaw(): Promise<FeedbinEntry[]> {
+	const now = Date.now();
+
+	if (allRssEntriesRawCache && allRssEntriesRawCache.expiresAt > now) {
+		return allRssEntriesRawCache.data;
+	}
+
+	const entries = await fetchRSSEntriesRaw('all');
+
+	// Keep read/unread results separate from the unread-only cache.
+	allRssEntriesRawCache = {
+		data: entries,
+		expiresAt: Date.now() + RSS_ENTRIES_CACHE_TTL_MS,
+	};
+
+	return entries;
+}
+
+async function fetchRSSEntriesRaw(readStatus: 'unread' | 'all'): Promise<FeedbinEntry[]> {
 	const fetchFeedbinResource = createFeedbinFetcher();
 	const entries: FeedbinEntry[] = [];
+	const readFilter = readStatus === 'unread' ? 'read=false&' : '';
 
 	for (let page = 1; entries.length < RSS_ENTRIES_RAW_LIMIT; page += 1) {
 		const batch = await fetchFeedbinResource<FeedbinEntry[]>(
-			`entries.json?read=false&per_page=${FEEDBIN_ENTRIES_PAGE_SIZE}&page=${page}`
+			`entries.json?${readFilter}per_page=${FEEDBIN_ENTRIES_PAGE_SIZE}&page=${page}`
 		);
 		entries.push(...batch.slice(0, RSS_ENTRIES_RAW_LIMIT - entries.length));
 
@@ -827,12 +893,6 @@ async function getRSSEntriesRaw(): Promise<FeedbinEntry[]> {
 			break;
 		}
 	}
-
-	// Cache only the complete successful result, including an empty unread list.
-	rssEntriesRawCache = {
-		data: entries,
-		expiresAt: Date.now() + RSS_ENTRIES_CACHE_TTL_MS,
-	};
 
 	return entries;
 }
